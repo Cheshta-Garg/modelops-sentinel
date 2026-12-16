@@ -19,6 +19,7 @@ from app.models.enums import ModelStatus
 from app.models.inference import InferenceRequest
 from app.models.model import Model, ModelVersion
 from app.schemas.inference import InferenceRequestPayload, InferenceResponse
+from app.services.deployment import deployment_service
 from app.storage.artifact_store import LocalArtifactStore
 
 logger = get_logger(__name__)
@@ -133,6 +134,36 @@ class InferenceEngine:
             status_code=422,
         )
 
+    @staticmethod
+    async def _dispatch_shadow_inference(
+        model_id: uuid.UUID,
+        shadow_version: ModelVersion,
+        deployment_id: uuid.UUID | None,
+        features: dict[str, Any] | list[Any],
+        primary_request_id: str,
+    ) -> None:
+        """Enqueue isolated shadow inference via QueueService (arq/Redis or MemoryQueueBackend).
+
+        Any enqueue failure is logged and swallowed so primary responses are never impacted.
+        """
+        try:
+            from app.services.queue import queue_service
+
+            await queue_service.enqueue(
+                "shadow_predict_task",
+                model_id=str(model_id),
+                shadow_version_id=str(shadow_version.id),
+                features=features,
+                primary_request_id=primary_request_id,
+                deployment_id=str(deployment_id) if deployment_id else None,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"Shadow inference enqueue failed (isolated from primary response): "
+                f"model_id={model_id} shadow_version={shadow_version.version_tag} "
+                f"primary_request_id={primary_request_id} error={exc}"
+            )
+
     async def predict(
         self,
         session: AsyncSession,
@@ -145,14 +176,16 @@ class InferenceEngine:
         if req_id == "-":
             req_id = uuid.uuid4().hex
 
-        # 1. Fetch Model and Target Version
+        # 1. Fetch Model and Resolve Version BEFORE Cache Lookup
         stmt = select(Model).where(Model.id == model_id).options(selectinload(Model.versions))
         model = (await session.execute(stmt)).scalar_one_or_none()
         if not model:
             raise NotFoundError(message=f"Model with id '{model_id}' was not found.")
 
-        # Resolve version: requested tag or highest validated version (ACTIVE or STAGING)
         target_version: ModelVersion | None = None
+        active_deployment_id: uuid.UUID | None = None
+        shadow_version: ModelVersion | None = None
+
         if payload.version_tag:
             target_version = next(
                 (v for v in model.versions if v.version_tag == payload.version_tag), None
@@ -162,17 +195,28 @@ class InferenceEngine:
                     message=f"Version '{payload.version_tag}' not found for model '{model.name}'."
                 )
         else:
-            eligible = [
-                v for v in model.versions if v.status in (ModelStatus.ACTIVE, ModelStatus.STAGING)
-            ]
-            if not eligible:
-                raise AppException(
-                    message=f"Model '{model.name}' has no active or staging versions deployed for inference.",
-                    code="NO_SERVICABLE_VERSION",
-                    status_code=400,
-                )
-            # Pick latest eligible version
-            target_version = sorted(eligible, key=lambda v: v.created_at, reverse=True)[0]
+            active_deployment = await deployment_service.get_active_deployment(
+                session, model.id, environment="production"
+            )
+            if active_deployment is not None:
+                decision = deployment_service.select_version_from_deployment(active_deployment)
+                target_version = decision.primary_version
+                active_deployment_id = decision.deployment_id
+                shadow_version = decision.shadow_version
+            else:
+                eligible = [
+                    v
+                    for v in model.versions
+                    if v.status in (ModelStatus.ACTIVE, ModelStatus.STAGING)
+                ]
+                if not eligible:
+                    raise AppException(
+                        message=f"Model '{model.name}' has no active or staging versions deployed for inference.",
+                        code="NO_SERVICABLE_VERSION",
+                        status_code=400,
+                    )
+                # Pick latest eligible version when no active deployment is configured
+                target_version = sorted(eligible, key=lambda v: v.created_at, reverse=True)[0]
 
         # Enforce lifecycle state requirement
         if target_version.status not in (ModelStatus.ACTIVE, ModelStatus.STAGING):
@@ -182,7 +226,7 @@ class InferenceEngine:
                 status_code=400,
             )
 
-        # 2. Check Redis Result Cache (Fail-Open with Circuit Breaker)
+        # 2. Check Redis Result Cache (Keyed by Selected Version; Fail-Open with Circuit Breaker)
         cache_key = self._compute_feature_cache_key(
             model.id, target_version.version_tag, payload.features
         )
@@ -213,6 +257,14 @@ class InferenceEngine:
                 track_inference(
                     model.name, target_version.version_tag, (t_end - t_start), status="cache_hit"
                 )
+                if shadow_version is not None:
+                    await self._dispatch_shadow_inference(
+                        model_id=model.id,
+                        shadow_version=shadow_version,
+                        deployment_id=active_deployment_id,
+                        features=payload.features,
+                        primary_request_id=req_id,
+                    )
                 return InferenceResponse(
                     request_id=req_id,
                     model=model.name,
@@ -292,6 +344,7 @@ class InferenceEngine:
         inf_record = InferenceRequest(
             request_id=req_id,
             model_version_id=target_version.id,
+            deployment_id=active_deployment_id,
             input_features=features_dict,
             prediction={"value": prediction, "confidence": round(confidence, 4)},
             latency_ms=latency_ms,
@@ -299,6 +352,16 @@ class InferenceEngine:
         )
         session.add(inf_record)
         await session.commit()
+
+        # 7. Dispatch Shadow Inference (Isolated via arq/Memory Queue)
+        if shadow_version is not None:
+            await self._dispatch_shadow_inference(
+                model_id=model.id,
+                shadow_version=shadow_version,
+                deployment_id=active_deployment_id,
+                features=payload.features,
+                primary_request_id=req_id,
+            )
 
         # Push to Redis buffer for downstream async worker telemetry processing
         if is_mocked or now_ts >= self._redis_offline_until:

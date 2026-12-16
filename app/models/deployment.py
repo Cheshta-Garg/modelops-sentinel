@@ -1,7 +1,7 @@
 import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Enum, Float, ForeignKey, String
+from sqlalchemy import Enum, Float, ForeignKey, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import GUID, Base, TimestampMixin
@@ -16,6 +16,24 @@ class Deployment(Base, TimestampMixin):
     """Traffic routing configuration binding active model versions to live endpoints."""
 
     __tablename__ = "deployments"
+    __table_args__ = (
+        Index(
+            "uq_deployments_active_model_env",
+            "model_id",
+            "environment",
+            unique=True,
+            sqlite_where=text("status = 'ACTIVE'"),
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
+        Index(
+            "uq_deployments_model_idempotency",
+            "model_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         GUID,
@@ -61,6 +79,14 @@ class Deployment(Base, TimestampMixin):
         Float,
         default=100.0,
         nullable=False,
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
+    request_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
     )
 
     # Relationships

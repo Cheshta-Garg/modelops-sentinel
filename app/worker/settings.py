@@ -9,6 +9,7 @@ from app.worker.tasks import (
     evaluate_drift_task,
     evaluate_ground_truth_task,
     process_telemetry_task,
+    shadow_predict_task,
 )
 
 logger = get_logger(__name__)
@@ -39,6 +40,7 @@ class WorkerSettings:
         process_telemetry_task,
         evaluate_drift_task,
         evaluate_ground_truth_task,
+        shadow_predict_task,
     ]
     redis_settings = RedisSettings(
         host=settings.REDIS_HOST,

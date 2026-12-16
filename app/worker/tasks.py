@@ -61,6 +61,8 @@ async def async_predict_task(
 
             version_tag = payload.get("version_tag")
             target_version: ModelVersion | None = None
+            active_deployment_id: uuid.UUID | None = None
+            shadow_version: ModelVersion | None = None
 
             if version_tag:
                 target_version = next(
@@ -71,18 +73,29 @@ async def async_predict_task(
                         message=f"Version '{version_tag}' not found for model '{model.name}'."
                     )
             else:
-                eligible = [
-                    v
-                    for v in model.versions
-                    if v.status in (ModelStatus.ACTIVE, ModelStatus.STAGING)
-                ]
-                if not eligible:
-                    raise AppException(
-                        message=f"Model '{model.name}' has no active or staging versions deployed for inference.",
-                        code="NO_SERVICABLE_VERSION",
-                        status_code=400,
-                    )
-                target_version = sorted(eligible, key=lambda v: v.created_at, reverse=True)[0]
+                from app.services.deployment import deployment_service
+
+                active_dep = await deployment_service.get_active_deployment(
+                    session, model.id, environment="production"
+                )
+                if active_dep is not None:
+                    decision = deployment_service.select_version_from_deployment(active_dep)
+                    target_version = decision.primary_version
+                    active_deployment_id = decision.deployment_id
+                    shadow_version = decision.shadow_version
+                else:
+                    eligible = [
+                        v
+                        for v in model.versions
+                        if v.status in (ModelStatus.ACTIVE, ModelStatus.STAGING)
+                    ]
+                    if not eligible:
+                        raise AppException(
+                            message=f"Model '{model.name}' has no active or staging versions deployed for inference.",
+                            code="NO_SERVICABLE_VERSION",
+                            status_code=400,
+                        )
+                    target_version = sorted(eligible, key=lambda v: v.created_at, reverse=True)[0]
 
             if target_version.status not in (ModelStatus.ACTIVE, ModelStatus.STAGING):
                 raise AppException(
@@ -133,6 +146,7 @@ async def async_predict_task(
             inf_record = InferenceRequest(
                 request_id=req_id,
                 model_version_id=target_version.id,
+                deployment_id=active_deployment_id,
                 input_features=features_dict,
                 prediction={"value": prediction, "confidence": round(confidence, 4)},
                 latency_ms=latency_ms,
@@ -140,6 +154,15 @@ async def async_predict_task(
             )
             session.add(inf_record)
             await session.commit()
+
+            if shadow_version is not None:
+                await inference_engine._dispatch_shadow_inference(
+                    model_id=model.id,
+                    shadow_version=shadow_version,
+                    deployment_id=active_deployment_id,
+                    features=features_input,
+                    primary_request_id=req_id,
+                )
 
             # Optional Redis buffer telemetry
             try:
@@ -345,9 +368,125 @@ async def evaluate_ground_truth_task(
         return result
 
 
+async def shadow_predict_task(
+    ctx: dict,
+    model_id: str,
+    shadow_version_id: str,
+    features: dict[str, Any] | list[Any],
+    primary_request_id: str,
+    deployment_id: str | None = None,
+) -> dict[str, Any]:
+    """Execute isolated shadow-version inference in the background worker.
+
+    Shadow failures are logged and contained so they never propagate to or affect
+    the primary production inference response.
+    """
+    t_start = time.perf_counter()
+    shadow_req_id = f"shadow:{primary_request_id}"[:64]
+    token = request_id_ctx.set(shadow_req_id)
+
+    try:
+        model_uuid = uuid.UUID(str(model_id))
+        shadow_ver_uuid = uuid.UUID(str(shadow_version_id))
+        dep_uuid = uuid.UUID(str(deployment_id)) if deployment_id else None
+
+        session_factory = ctx.get("session_factory") or AsyncSessionLocal
+        async with session_factory() as session:
+            model = (
+                await session.execute(select(Model).where(Model.id == model_uuid))
+            ).scalar_one_or_none()
+            shadow_version = (
+                await session.execute(
+                    select(ModelVersion).where(
+                        ModelVersion.id == shadow_ver_uuid,
+                        ModelVersion.model_id == model_uuid,
+                    )
+                )
+            ).scalar_one_or_none()
+
+            if not model or not shadow_version:
+                logger.warning(
+                    f"[ShadowWorker] Model '{model_id}' or shadow version '{shadow_version_id}' not found."
+                )
+                return {
+                    "status": "SHADOW_FAILED",
+                    "primary_request_id": primary_request_id,
+                    "shadow_request_id": shadow_req_id,
+                    "error": "Shadow model or version not found.",
+                }
+
+            X_input, features_dict = inference_engine._format_features(
+                features, shadow_version.input_schema
+            )
+            model_obj = inference_engine._get_loaded_model(shadow_version)
+            raw_pred = model_obj.predict(X_input)[0]
+            prediction: Any = (
+                int(raw_pred)
+                if isinstance(raw_pred, (np.integer, int))
+                else float(raw_pred)
+                if isinstance(raw_pred, (np.floating, float))
+                else str(raw_pred)
+            )
+
+            confidence = 1.0
+            if hasattr(model_obj, "predict_proba") and callable(model_obj.predict_proba):
+                probas = model_obj.predict_proba(X_input)[0]
+                confidence = float(np.max(probas))
+
+            t_end = time.perf_counter()
+            latency_ms = round((t_end - t_start) * 1000, 2)
+            track_inference(
+                model=model.name,
+                version=shadow_version.version_tag,
+                duration_seconds=(t_end - t_start),
+                status="shadow_success",
+            )
+
+            shadow_record = InferenceRequest(
+                request_id=shadow_req_id,
+                model_version_id=shadow_version.id,
+                deployment_id=dep_uuid,
+                input_features=features_dict,
+                prediction={"value": prediction, "confidence": round(confidence, 4)},
+                latency_ms=latency_ms,
+                cached=False,
+            )
+            session.add(shadow_record)
+            await session.commit()
+
+            logger.info(
+                f"[ShadowWorker] Shadow inference completed: model={model.name} "
+                f"version={shadow_version.version_tag} pred={prediction} latency={latency_ms}ms"
+            )
+            return {
+                "status": "SHADOW_COMPLETED",
+                "primary_request_id": primary_request_id,
+                "shadow_request_id": shadow_req_id,
+                "model": model.name,
+                "version": shadow_version.version_tag,
+                "prediction": prediction,
+                "confidence": round(confidence, 4),
+                "latency_ms": latency_ms,
+            }
+    except Exception as exc:
+        logger.warning(
+            f"[ShadowWorker] Isolated shadow inference failed for primary_request_id="
+            f"'{primary_request_id}' (shadow_version='{shadow_version_id}'): {exc}"
+        )
+        return {
+            "status": "SHADOW_FAILED",
+            "primary_request_id": primary_request_id,
+            "shadow_request_id": shadow_req_id,
+            "error": str(exc),
+        }
+    finally:
+        request_id_ctx.reset(token)
+
+
 TASK_REGISTRY = {
     "async_predict_task": async_predict_task,
     "process_telemetry_task": process_telemetry_task,
     "evaluate_drift_task": evaluate_drift_task,
     "evaluate_ground_truth_task": evaluate_ground_truth_task,
+    "shadow_predict_task": shadow_predict_task,
 }

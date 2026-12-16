@@ -2,7 +2,7 @@ import json
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import require_roles
@@ -11,6 +11,7 @@ from app.core.logging import request_id_ctx
 from app.db.session import get_db_session
 from app.models.enums import ArtifactFormat, ModelStatus, UserRole
 from app.models.user import User
+from app.schemas.deployment import DeploymentListResponse, DeploymentResponse, DeployRequest
 from app.schemas.drift import ModelDriftResponse
 from app.schemas.ground_truth import (
     FeedbackCreateRequest,
@@ -27,6 +28,7 @@ from app.schemas.model import (
     ModelVersionSummaryResponse,
 )
 from app.services.audit import AuditService
+from app.services.deployment import deployment_service
 from app.services.drift import drift_service
 from app.services.ground_truth import ground_truth_service
 from app.services.inference import inference_engine
@@ -510,3 +512,61 @@ async def trigger_model_performance_evaluation(
         "evaluated_at": perf_record.evaluated_at.isoformat(),
         "status": "COMPLETED",
     }
+
+
+@router.post(
+    "/{id}/deploy",
+    response_model=DeploymentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Deploy model version(s) using full, canary, or shadow strategy",
+    description=(
+        "Creates or updates the active deployment routing configuration for a model. "
+        "Supports Idempotency-Key header for safe retries. Requires ENGINEER or ADMIN role."
+    ),
+)
+async def deploy_model(
+    id: uuid.UUID,
+    payload: DeployRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(require_roles(UserRole.ENGINEER, UserRole.ADMIN)),
+    session: AsyncSession = Depends(get_db_session),
+) -> DeploymentResponse:
+    result = await deployment_service.deploy_model(
+        session=session,
+        model_id=id,
+        payload=payload,
+        idempotency_key=idempotency_key,
+        user_id=current_user.id,
+    )
+    if result.idempotent_replay:
+        response.status_code = status.HTTP_200_OK
+    return result
+
+
+@router.get(
+    "/{id}/deployments",
+    response_model=DeploymentListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List active and historical deployments for a model",
+    description=(
+        "Returns the active deployment configuration and deployment history for a model. "
+        "Requires VIEWER, OPERATOR, ENGINEER, or ADMIN role."
+    ),
+)
+async def list_model_deployments(
+    id: uuid.UUID,
+    environment: str | None = Query(None, description="Optional environment filter"),
+    limit: int = Query(50, ge=1, le=200, description="Maximum deployment records to return"),
+    current_user: User = Depends(
+        require_roles(UserRole.VIEWER, UserRole.OPERATOR, UserRole.ENGINEER, UserRole.ADMIN)
+    ),
+    session: AsyncSession = Depends(get_db_session),
+) -> DeploymentListResponse:
+    report = await deployment_service.list_deployments(
+        session=session,
+        model_id=id,
+        environment=environment,
+        limit=limit,
+    )
+    return DeploymentListResponse(**report)
