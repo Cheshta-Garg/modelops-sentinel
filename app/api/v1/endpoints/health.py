@@ -1,7 +1,6 @@
 import asyncio
 from typing import Any
 
-import asyncpg
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Query, Response, status
 
@@ -17,6 +16,8 @@ settings = get_settings()
 async def check_postgres() -> dict[str, Any]:
     """Verify PostgreSQL connectivity asynchronously."""
     try:
+        import asyncpg
+
         conn = await asyncio.wait_for(
             asyncpg.connect(
                 host=settings.POSTGRES_HOST,
